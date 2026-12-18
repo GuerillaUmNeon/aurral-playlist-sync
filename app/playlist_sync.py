@@ -187,7 +187,7 @@ def sync_once() -> None:
             LOG.error("%s", exc)
             continue
 
-        active_names.add(namea)
+        active_names.add(name)
         playlist_output = OUTPUT_DIR / name
 
         try:
