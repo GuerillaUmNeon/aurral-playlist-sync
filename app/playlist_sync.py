@@ -54,21 +54,26 @@ def read_playlist(m3u: Path) -> list[str]:
         entries.append(line)
     return entries
 
+def resolve_track(m3u: Path, entry: str) -> tuple[Path | None, bool]:
+    # Resolve relative to the M3U playlist.
+    source = (m3u.parent / entry).resolve()
 
-def resolve_track(m3u: Path, entry: str) -> Path | None:
-    # Aurral's sample M3U paths are relative to the playlist file.
-    candidate = (m3u.parent / entry).resolve()
-    data_root = DATA_DIR.resolve()
+    # Ignore tracks managed by Aurral Flows.
+    flows_root = (DATA_DIR / "_flows").resolve()
+    if is_within(source, flows_root):
+        return None, True
 
-    if not is_within(candidate, data_root):
-        LOG.warning("Skipping path outside DATA_DIR: %s (%s)", entry, m3u.name)
-        return None
+    # Reject paths outside the music library.
+    if not is_within(source, DATA_DIR):
+        LOG.warning("Skipping path outside music root: %s", entry)
+        return None, False
 
-    if not candidate.is_file():
-        LOG.warning("Track not found: %s (playlist %s)", candidate, m3u.name)
-        return None
+    if not source.is_file():
+        LOG.warning("Track not found: %s (playlist %s)", source, m3u.name)
+        return None, False
 
-    return candidate
+    return source, False
+
 
 
 def same_file_content_version(source: Path, destination: Path) -> bool:
@@ -173,10 +178,7 @@ def sync_once() -> None:
 
     playlists = sorted(PLAYLIST_DIR.glob("*.m3u"))
     active_names: set[str] = set()
-    processed = 0
-    linked = 0
-    copied = 0
-    skipped = 0
+    processed = hardlinks = copies = skipped = ignored_flows = 0
 
     for m3u in playlists:
         try:
@@ -185,7 +187,7 @@ def sync_once() -> None:
             LOG.error("%s", exc)
             continue
 
-        active_names.add(name)
+        active_names.add(namea)
         playlist_output = OUTPUT_DIR / name
 
         try:
@@ -197,8 +199,14 @@ def sync_once() -> None:
 
         expected: set[Path] = set()
         for entry in entries:
-            source = resolve_track(m3u, entry)
+            source, is_flow = resolve_track(m3u, entry)
+
+            if is_flow:
+                ignored_flows += 1
+                continue
+
             if source is None:
+                skipped += 1
                 continue
 
             # Retain artist/album hierarchy below each playlist folder.
@@ -235,8 +243,9 @@ def sync_once() -> None:
 
     remove_empty_directories(OUTPUT_DIR)
     LOG.info(
-        "Sync complete: %d/%d playlists read; %d hardlinks, %d copies, %d skipped",
-        processed, len(playlists), linked, copied, skipped
+        "Sync complete: %d/%d playlists read; "
+        "%d hardlinks, %d copies, %d skipped, %d Flow tracks ignored",
+        processed, len(playlists), hardlinks, copies, skipped, ignored_flows
     )
 
 
