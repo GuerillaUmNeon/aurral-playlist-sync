@@ -1,17 +1,21 @@
 services:
   playlist-sync:
-    image: python:3.12-alpine
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: aurral-playlist-sync:latest
     container_name: aurral-playlist-sync
     restart: unless-stopped
     user: "${PUID:-1000}:${PGID:-1000}"
+
     environment:
       DATA_DIR: /music
       PLAYLIST_DIR: /aurral/_playlists
       OUTPUT_DIR: /aurral/_playlist_downloads
       SYNC_INTERVAL: "${SYNC_INTERVAL:-60}"
       COPY_FALLBACK: "${COPY_FALLBACK:-true}"
+
     volumes:
-      - "${MUSIC_PATH:?Set MUSIC_PATH in .env}:/music:ro"
-      - "${AURRAL_PATH:?Set AURRAL_PATH in .env}:/aurral"
-      - ./app/playlist_sync.py:/app/playlist_sync.py:ro
-    command: ["python", "-u", "/app/playlist_sync.py"]
+      - "${MUSIC_PATH:?Set MUSIC_PATH in Komodo Environment}:/music"
+      - "${AURRAL_PATH:?Set AURRAL_PATH in Komodo Environment}:/aurral"
+
