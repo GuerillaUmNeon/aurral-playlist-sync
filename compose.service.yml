@@ -1,0 +1,19 @@
+# Merge this service into the `services:` section of your existing compose file.
+# Keep the existing Aurral service unchanged.
+  playlist-sync:
+    image: python:3.12-alpine
+    container_name: aurral-playlist-sync
+    restart: unless-stopped
+    user: "666:665"
+    environment:
+      DATA_DIR: /data
+      PLAYLIST_DIR: /data/_playlists
+      OUTPUT_DIR: /data/_playlist_downloads
+      SYNC_INTERVAL: "60"
+      COPY_FALLBACK: "true"
+    volumes:
+      - ${MUSIC}:/data
+      # Match the host source of Aurral's existing _playlists mount:
+      - /data/media/aurral/_playlists:/data/_playlists:ro
+      - ./aurral-playlist-sync/app/playlist_sync.py:/app/playlist_sync.py:ro
+    command: ["python", "-u", "/app/playlist_sync.py"]
