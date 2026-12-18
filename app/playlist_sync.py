@@ -101,14 +101,6 @@ def destination_for(path: Path) -> Path:
     relative = path.relative_to(VIRTUAL_DATA)
     return OUTPUT_DIR / relative
 
-
-def protected(path: Path) -> bool:
-    parts = path.parts
-    if len(parts) < 3:
-        return False
-    return tuple(parts[-3:]) in PROTECTED
-
-
 def read_playlist(path: Path) -> list[str]:
     return path.read_text(encoding="utf-8-sig").splitlines()
 
@@ -216,9 +208,6 @@ def process_entry(entry: str, playlist_name: str) -> tuple[str, str | None]:
         LOG.warning("Skipping path outside /data: %s", entry)
         return "skipped", None
 
-    if protected(virtual):
-        return "protected", None
-
     source = host_source(virtual)
     if not source.is_file():
         LOG.warning("Source file not found: %s", source)
@@ -226,6 +215,7 @@ def process_entry(entry: str, playlist_name: str) -> tuple[str, str | None]:
 
     if not is_eligible_to_move(virtual):
         return "preserved", None
+
     destination = destination_for(virtual)
     new_virtual = VIRTUAL_OUTPUT / virtual.relative_to(VIRTUAL_DATA)
 
