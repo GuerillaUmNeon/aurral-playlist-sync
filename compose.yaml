@@ -3,18 +3,15 @@ services:
     image: python:3.12-alpine
     container_name: aurral-playlist-sync
     restart: unless-stopped
-    user: "666:665"
+    user: "${PUID:-1000}:${PGID:-1000}"
     environment:
-      DATA_DIR: /data
-      PLAYLIST_DIR: /data/_playlists
-      OUTPUT_DIR: /data/_playlist_downloads
-      SYNC_INTERVAL: "60"
-      COPY_FALLBACK: "true"
+      DATA_DIR: /music
+      PLAYLIST_DIR: /aurral/_playlists
+      OUTPUT_DIR: /aurral/_playlist_downloads
+      SYNC_INTERVAL: "${SYNC_INTERVAL:-60}"
+      COPY_FALLBACK: "${COPY_FALLBACK:-true}"
     volumes:
-      - /data/media/music:/data
-      - /data/media/aurral/_playlists:/data/_playlists:ro
+      - "${MUSIC_PATH:?Set MUSIC_PATH in .env}:/music:ro"
+      - "${AURRAL_PATH:?Set AURRAL_PATH in .env}:/aurral"
       - ./app/playlist_sync.py:/app/playlist_sync.py:ro
-    command:
-      - python
-      - -u
-      - /app/playlist_sync.py
+    command: ["python", "-u", "/app/playlist_sync.py"]
