@@ -1,28 +1,40 @@
+
 #!/usr/bin/env python3
-"""Mirror Aurral M3U playlist tracks into a separate directory."""
+"""Move Aurral playlist tracks into a shared destination and rewrite M3Us."""
 
 from __future__ import annotations
 
-import errno
 import logging
 import os
 import shutil
+import sqlite3
+import sys
 import time
 from pathlib import Path
 
 LOG = logging.getLogger("aurral-playlist-sync")
 
-DATA_DIR = Path(os.environ.get("DATA_DIR", "/music")).resolve()
-PLAYLIST_DIR = Path(os.environ.get("PLAYLIST_DIR", "/aurral/_playlists")).resolve()
-OUTPUT_DIR = Path(os.environ.get("OUTPUT_DIR", "/aurral/_playlist_downloads")).resolve()
-INTERVAL = max(10, int(os.environ.get("SYNC_INTERVAL", "60")))
-COPY_FALLBACK = os.environ.get("COPY_FALLBACK", "true").lower() in {
-    "1", "true", "yes", "on"
+DATA_DIR = Path(os.getenv("DATA_DIR", "/music")).resolve()
+PLAYLIST_DIR = Path(os.getenv("PLAYLIST_DIR", "/aurral/_playlists")).resolve()
+OUTPUT_DIR = Path(os.getenv("OUTPUT_DIR", "/aurral/_playlist_downloads")).resolve()
+CONFIG_DIR = Path(os.getenv("CONFIG_DIR", "/config")).resolve()
+DB_PATH = CONFIG_DIR / "aurral.db"
+
+INTERVAL = max(10, int(os.getenv("SYNC_INTERVAL", "60")))
+DRY_RUN = os.getenv("DRY_RUN", "true").lower() in {"1", "true", "yes", "on"}
+
+VIRTUAL_DATA = Path("/data")
+VIRTUAL_PLAYLISTS = VIRTUAL_DATA / "_playlists"
+VIRTUAL_FLOWS = VIRTUAL_DATA / "_flows"
+VIRTUAL_OUTPUT = VIRTUAL_DATA / "_playlist_downloads"
+
+PROTECTED = {
+    ("Comeback Kid", "Chosen Hell", "03 - Shedding Season.flac"),
+    ("KISS", "Creatures of the Night", "01 - Creatures of the Night.flac"),
 }
-FLOWS_VIRTUAL_DIR = (DATA_DIR / "_flows").resolve()
 
 
-def is_within(path: Path, parent: Path) -> bool:
+def inside(path: Path, parent: Path) -> bool:
     try:
         path.relative_to(parent)
         return True
@@ -30,191 +42,258 @@ def is_within(path: Path, parent: Path) -> bool:
         return False
 
 
-def read_playlist(m3u: Path) -> list[str]:
-    content = m3u.read_text(encoding="utf-8-sig")
-    return [
-        line.strip()
-        for line in content.splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
-    ]
+def virtual_path(entry: str) -> Path:
+    """Resolve an M3U entry using Aurral's virtual /data layout."""
+    return (VIRTUAL_PLAYLISTS / entry).resolve()
 
 
-def resolve_track(m3u: Path, entry: str) -> tuple[Path | None, bool]:
-    # Resolve using Aurral virtual /data/_playlists location. This makes
-    # ../Artist/... resolve inside DATA_DIR even though M3Us are mounted apart.
-    source = (DATA_DIR / "_playlists" / entry).resolve()
-
-    # Flow tracks are managed separately by Aurral; never mirror them.
-    if is_within(source, FLOWS_VIRTUAL_DIR):
-        return None, True
-
-    # Only mirror files belonging to the configured music library.
-    if not is_within(source, DATA_DIR):
-        LOG.warning("Skipping path outside music root: %s", entry)
-        return None, False
-
-    # Never ingest our own generated playlist output.
-    if is_within(source, OUTPUT_DIR):
-        LOG.warning("Skipping generated playlist path: %s", entry)
-        return None, False
-
-    if not source.is_file():
-        LOG.warning("Track not found: %s (playlist %s)", source, m3u.name)
-        return None, False
-
-    return source, False
+def host_source(path: Path) -> Path:
+    """Translate a virtual /data path to the music bind mount."""
+    relative = path.relative_to(VIRTUAL_DATA)
+    return DATA_DIR / relative
 
 
-def same_file_version(source: Path, destination: Path) -> bool:
-    try:
-        src = source.stat()
-        dst = destination.stat()
-        return src.st_size == dst.st_size and src.st_mtime_ns == dst.st_mtime_ns
-    except OSError:
+def destination_for(path: Path) -> Path:
+    """Keep the Artist/Album/filename structure in the shared destination."""
+    relative = path.relative_to(VIRTUAL_DATA)
+    return OUTPUT_DIR / relative
+
+
+def protected(path: Path) -> bool:
+    parts = path.parts
+    if len(parts) < 3:
         return False
+    return tuple(parts[-3:]) in PROTECTED
 
 
-def install_track(source: Path, destination: Path) -> str:
+def read_playlist(path: Path) -> list[str]:
+    return path.read_text(encoding="utf-8-sig").splitlines()
+
+
+def write_playlist(path: Path, lines: list[str]) -> None:
+    temporary = path.with_name(path.name + ".sync-tmp")
+    content = "\n".join(lines) + "\n"
+    try:
+        temporary.write_text(content, encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def move_file(source: Path, destination: Path) -> None:
+    """Move without overwriting an existing destination."""
+    if destination.exists():
+        raise FileExistsError(f"Destination already exists: {destination}")
+
     destination.parent.mkdir(parents=True, exist_ok=True)
 
+    # shutil.move handles cross-filesystem bind mounts too.
+    shutil.move(str(source), str(destination))
+
+
+def update_database(old_virtual: Path, new_virtual: Path) -> None:
+    """Update Aurral's media path, retaining one row per matching track."""
+    if not DB_PATH.is_file():
+        raise FileNotFoundError(f"Aurral database not found: {DB_PATH}")
+
+    old_path = old_virtual.as_posix()
+    new_path = new_virtual.as_posix()
+
+    db = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        db.execute("PRAGMA busy_timeout=30000")
+        db.execute("BEGIN IMMEDIATE")
+
+        old_rows = db.execute("""
+            SELECT id, track_id
+            FROM library_media_files
+            WHERE source = 'aurral' AND path = ?
+        """, (old_path,)).fetchall()
+
+        for media_id, track_id in old_rows:
+            target_rows = db.execute("""
+                SELECT id, track_id
+                FROM library_media_files
+                WHERE source = 'aurral' AND path = ?
+            """, (new_path,)).fetchall()
+
+            conflicting = [r for r in target_rows if r[1] != track_id]
+            if conflicting:
+                raise RuntimeError(
+                    f"Database destination belongs to another track: {new_path}"
+                )
+
+            if target_rows:
+                # The destination record already represents this track.
+                db.execute(
+                    "DELETE FROM library_media_files WHERE id = ?",
+                    (media_id,),
+                )
+            else:
+                db.execute("""
+                    UPDATE library_media_files
+                    SET path = ?, updated_at = ?
+                    WHERE id = ?
+                """, (new_path, int(time.time()), media_id))
+
+        db.commit()
+
+        if not old_rows:
+            LOG.warning(
+                "No existing Aurral media row for %s; "
+                "Aurral may need to rescan this track",
+                old_path,
+            )
+
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def process_entry(entry: str, playlist_name: str) -> tuple[str, str | None]:
+    """Return (status, rewritten entry or None)."""
+    try:
+        virtual = virtual_path(entry)
+    except (OSError, ValueError):
+        LOG.warning("Invalid playlist path: %s", entry)
+        return "skipped", None
+
+    if inside(virtual, VIRTUAL_FLOWS):
+        return "flow", None
+
+    if inside(virtual, VIRTUAL_OUTPUT):
+        # Already points to the destination; do not move it again.
+        existing = host_source(virtual)
+        if existing.is_file():
+            return "already_moved", None
+        LOG.warning("Destination playlist entry is missing: %s", entry)
+        return "missing", None
+
+    if not inside(virtual, VIRTUAL_DATA):
+        LOG.warning("Skipping path outside /data: %s", entry)
+        return "skipped", None
+
+    if protected(virtual):
+        return "protected", None
+
+    source = host_source(virtual)
+    if not source.is_file():
+        LOG.warning("Source file not found: %s", source)
+        return "missing", None
+
+    destination = destination_for(virtual)
+    new_virtual = VIRTUAL_OUTPUT / virtual.relative_to(VIRTUAL_DATA)
+
+    # Check audio and sidecar conflicts before moving either file.
+    source_lrc = source.with_suffix(".lrc")
+    destination_lrc = destination.with_suffix(".lrc")
+
     if destination.exists():
-        try:
-            if os.path.samefile(source, destination):
-                return "hardlink"
-        except OSError:
-            pass
+        LOG.error("Destination already exists; refusing to overwrite: %s", destination)
+        return "conflict", None
 
-        if destination.is_file() and same_file_version(source, destination):
-            return "existing-copy"
+    if source_lrc.exists() and destination_lrc.exists():
+        LOG.error("LRC destination already exists; refusing move: %s", destination_lrc)
+        return "conflict", None
 
-        destination.unlink()
+    if DRY_RUN:
+        LOG.info("DRY RUN: would move %s -> %s", source, destination)
+        return "dry_run", None
 
-    try:
-        os.link(source, destination)
-        return "hardlink"
-    except OSError as exc:
-        fallback_errors = {
-            errno.EXDEV,
-            errno.EPERM,
-            errno.EACCES,
-            getattr(errno, "ENOTSUP", errno.EPERM),
-            getattr(errno, "EOPNOTSUPP", errno.EPERM),
-        }
-        if not COPY_FALLBACK or exc.errno not in fallback_errors:
-            raise
-
-        temporary = destination.with_name(destination.name + ".sync-tmp")
-        try:
-            temporary.unlink(missing_ok=True)
-            shutil.copy2(source, temporary)
-            os.replace(temporary, destination)
-        finally:
-            temporary.unlink(missing_ok=True)
-
-        return "copy"
-
-
-def prune_playlist(directory: Path, expected: set[Path]) -> None:
-    """Remove obsolete entries only inside the generated playlist folder."""
-    if not directory.exists():
-        return
-
-    for path in sorted(
-        directory.rglob("*"),
-        key=lambda item: len(item.parts),
-        reverse=True,
-    ):
-        if path.is_file() or path.is_symlink():
-            if path not in expected:
-                path.unlink(missing_ok=True)
-        elif path.is_dir():
-            try:
-                path.rmdir()
-            except OSError:
-                pass
+    audio_moved = False
+    lrc_moved = False
 
     try:
-        directory.rmdir()
-    except OSError:
-        pass
+        move_file(source, destination)
+        audio_moved = True
+
+        if source_lrc.is_file():
+            move_file(source_lrc, destination_lrc)
+            lrc_moved = True
+
+        update_database(virtual, new_virtual)
+
+        # Aurral M3U paths are relative to /data/_playlists.
+        rewritten = os.path.relpath(
+            new_virtual,
+            VIRTUAL_PLAYLISTS,
+        )
+        return "moved", rewritten
+
+    except Exception:
+        LOG.exception("Move failed for %s", source)
+
+        # Best-effort restore if the database update or sidecar move failed.
+        try:
+            if lrc_moved and destination_lrc.exists():
+                move_file(destination_lrc, source_lrc)
+            if audio_moved and destination.exists():
+                move_file(destination, source)
+        except Exception:
+            LOG.exception("Could not fully restore source files after failure")
+
+        return "error", None
 
 
 def sync_once() -> None:
-    if not DATA_DIR.is_dir():
-        LOG.error("Music directory does not exist: %s", DATA_DIR)
-        return
-    if not PLAYLIST_DIR.is_dir():
-        LOG.error("Playlist directory does not exist: %s", PLAYLIST_DIR)
+    if not DATA_DIR.is_dir() or not PLAYLIST_DIR.is_dir():
+        LOG.error("Music or playlist directory is unavailable")
         return
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
     playlists = sorted(PLAYLIST_DIR.glob("*.m3u"))
-    active_names: set[str] = set()
+    totals = {
+        "moved": 0,
+        "flow": 0,
+        "protected": 0,
+        "already_moved": 0,
+        "missing": 0,
+        "skipped": 0,
+        "conflict": 0,
+        "error": 0,
+        "dry_run": 0,
+    }
 
-    processed = 0
-    hardlinks = 0
-    copies = 0
-    skipped = 0
-    ignored_flows = 0
-
-    for m3u in playlists:
-        name = m3u.stem
-        if name in {"", ".", ".."} or Path(name).name != name:
-            LOG.warning("Skipping unsafe playlist name: %s", m3u.name)
-            continue
-
-        active_names.add(name)
-        playlist_output = OUTPUT_DIR / name
-
+    for playlist in playlists:
         try:
-            entries = read_playlist(m3u)
+            lines = read_playlist(playlist)
         except (OSError, UnicodeError):
-            LOG.exception("Cannot read %s; preserving previous output", m3u)
+            LOG.exception("Cannot read playlist %s", playlist)
             continue
 
-        expected: set[Path] = set()
+        changed = False
+        rewritten_lines = []
 
-        for entry in entries:
-            source, is_flow = resolve_track(m3u, entry)
+        for line in lines:
+            stripped = line.strip()
 
-            if is_flow:
-                ignored_flows += 1
+            if not stripped or stripped.startswith("#"):
+                rewritten_lines.append(line)
                 continue
 
-            if source is None:
-                skipped += 1
-                continue
+            status, new_entry = process_entry(stripped, playlist.stem)
+            totals[status] = totals.get(status, 0) + 1
 
-            relative = source.relative_to(DATA_DIR)
-            destination = playlist_output / relative
-            expected.add(destination)
+            if new_entry is not None:
+                rewritten_lines.append(new_entry)
+                changed = True
+            else:
+                rewritten_lines.append(line)
 
+        if changed and not DRY_RUN:
             try:
-                result = install_track(source, destination)
-                if result == "hardlink":
-                    hardlinks += 1
-                elif result == "copy":
-                    copies += 1
+                write_playlist(playlist, rewritten_lines)
+                LOG.info("Rewrote playlist: %s", playlist.name)
             except OSError:
-                LOG.exception("Could not install track: %s", source)
-                skipped += 1
-
-        # Preserve existing entries for missing source tracks because their
-        # hardlinks/copies may still be valid. Prune only entries no longer listed.
-        prune_playlist(playlist_output, expected)
-        processed += 1
-
-    # Remove output folders for playlists that have been deleted.
-    # This operation is restricted to OUTPUT_DIR.
-    for child in OUTPUT_DIR.iterdir():
-        if child.is_dir() and not child.is_symlink() and child.name not in active_names:
-            shutil.rmtree(child)
+                LOG.exception("Could not rewrite playlist %s", playlist.name)
 
     LOG.info(
-        "Sync complete: %d/%d playlists read; "
-        "%d hardlinks, %d copies, %d skipped, %d Flow tracks ignored",
-        processed, len(playlists), hardlinks, copies, skipped, ignored_flows
+        "Sync complete (%s): %s",
+        "DRY RUN" if DRY_RUN else "LIVE",
+        totals,
     )
 
 
@@ -223,10 +302,16 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
+
     LOG.info(
-        "Started: DATA_DIR=%s PLAYLIST_DIR=%s OUTPUT_DIR=%s interval=%ss",
-        DATA_DIR, PLAYLIST_DIR, OUTPUT_DIR, INTERVAL,
+        "Started: music=%s playlists=%s output=%s database=%s "
+        "interval=%ss dry_run=%s",
+        DATA_DIR, PLAYLIST_DIR, OUTPUT_DIR, DB_PATH, INTERVAL, DRY_RUN,
     )
+
+    if "--once" in sys.argv:
+        sync_once()
+        return
 
     while True:
         try:
