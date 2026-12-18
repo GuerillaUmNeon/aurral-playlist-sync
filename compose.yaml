@@ -1,0 +1,20 @@
+services:
+  playlist-sync:
+    image: python:3.12-alpine
+    container_name: aurral-playlist-sync
+    restart: unless-stopped
+    user: "666:665"
+    environment:
+      DATA_DIR: /data
+      PLAYLIST_DIR: /data/_playlists
+      OUTPUT_DIR: /data/_playlist_downloads
+      SYNC_INTERVAL: "60"
+      COPY_FALLBACK: "true"
+    volumes:
+      - /data/media/music:/data
+      - /data/media/aurral/_playlists:/data/_playlists:ro
+      - ./app/playlist_sync.py:/app/playlist_sync.py:ro
+    command:
+      - python
+      - -u
+      - /app/playlist_sync.py
