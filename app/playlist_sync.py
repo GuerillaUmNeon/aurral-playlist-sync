@@ -28,10 +28,53 @@ VIRTUAL_PLAYLISTS = VIRTUAL_DATA / "_playlists"
 VIRTUAL_FLOWS = VIRTUAL_DATA / "_flows"
 VIRTUAL_OUTPUT = VIRTUAL_DATA / "_playlist_downloads"
 
-PROTECTED = {
-    ("Comeback Kid", "Chosen Hell", "03 - Shedding Season.flac"),
-    ("KISS", "Creatures of the Night", "01 - Creatures of the Night.flac"),
-}
+
+def is_eligible_to_move(virtual_path: Path) -> bool:
+    """
+    Only move tracks whose album is explicitly unmonitored
+    and whose track is also unmonitored.
+    Unknown or missing monitoring information means preserve.
+    """
+    if not DB_PATH.is_file():
+        LOG.error("Aurral database unavailable; refusing to move")
+        return False
+
+    db = sqlite3.connect(
+        f"file:{DB_PATH}?mode=ro",
+        uri=True,
+        timeout=30,
+    )
+
+    try:
+        row = db.execute("""
+            SELECT
+                t.monitored,
+                lm.monitor_mode
+            FROM library_media_files mf
+            JOIN library_tracks t
+                ON t.id = mf.track_id
+            LEFT JOIN library_management lm
+                ON lm.entity_kind = 'album'
+               AND lm.entity_id = mf.album_id
+            WHERE mf.source = 'aurral'
+              AND mf.path = ?
+              AND mf.available = 1
+        """, (virtual_path.as_posix(),)).fetchone()
+
+        if row is None:
+            LOG.info("Preserving track without matching media record: %s",
+                     virtual_path)
+            return False
+
+        track_monitored, album_mode = row
+
+        return (
+            track_monitored == 0
+            and album_mode == "unmonitored"
+        )
+
+    finally:
+        db.close()
 
 
 def inside(path: Path, parent: Path) -> bool:
@@ -160,15 +203,13 @@ def process_entry(entry: str, playlist_name: str) -> tuple[str, str | None]:
         LOG.warning("Invalid playlist path: %s", entry)
         return "skipped", None
 
-    if inside(virtual, VIRTUAL_FLOWS):
-        return "flow", None
-
     if inside(virtual, VIRTUAL_OUTPUT):
-        # Already points to the destination; do not move it again.
-        existing = host_source(virtual)
+        existing = OUTPUT_DIR / virtual.relative_to(VIRTUAL_OUTPUT)
+
         if existing.is_file():
             return "already_moved", None
-        LOG.warning("Destination playlist entry is missing: %s", entry)
+
+        LOG.warning("Destination file missing: %s", existing)
         return "missing", None
 
     if not inside(virtual, VIRTUAL_DATA):
@@ -183,6 +224,8 @@ def process_entry(entry: str, playlist_name: str) -> tuple[str, str | None]:
         LOG.warning("Source file not found: %s", source)
         return "missing", None
 
+    if not is_eligible_to_move(virtual):
+        return "preserved", None
     destination = destination_for(virtual)
     new_virtual = VIRTUAL_OUTPUT / virtual.relative_to(VIRTUAL_DATA)
 
